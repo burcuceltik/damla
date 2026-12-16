@@ -40,51 +40,76 @@
     if (sm) sm.textContent = String(e && e.message || e).slice(0, 160);
   }
 
-  // ---------------------------------------------------------------- dosya indirme (ilerlemeli)
-  async function fetchBytes(url, from, to, label) {
-    var r = await realFetch(url);
-    if (!r.ok) throw new Error(url + " indirilemedi (" + r.status + ")");
-    var total = +r.headers.get("content-length") || 0;
-    if (!r.body || !total) { var b = new Uint8Array(await r.arrayBuffer()); step(to, label); return b; }
-    var reader = r.body.getReader(), chunks = [], got = 0;
-    for (;;) {
-      var x = await reader.read(); if (x.done) break;
-      chunks.push(x.value); got += x.value.length;
-      step(from + (to - from) * Math.min(1, got / total), label + " %" + Math.round(100 * got / total));
-    }
-    var out = new Uint8Array(got), o = 0;
-    chunks.forEach(function (c) { out.set(c, o); o += c.length; });
-    return out;
+  // ---------------------------------------------------------------- çekirdek (paylaşılan çalışan ya da sayfa içi)
+  var CORE = ROOT + "motor/damla-cekirdek.js?s=1";
+  var pending = {}, seq = 0, port = null, inPage = null;
+  var readyResolve, readyReject;
+  var ready = new Promise(function (ok, no) { readyResolve = ok; readyReject = no; });
+  ready.then(done, fail);
+  function startInPage() {
+    var sc = document.createElement("script"); sc.src = CORE;
+    sc.onload = function () {
+      inPage = window.DamlaCekirdek.create(ROOT, step);
+      inPage.ready.then(readyResolve, readyReject);
+    };
+    sc.onerror = function () { readyReject(new Error("çekirdek yüklenemedi")); };
+    (document.head || document.documentElement).appendChild(sc);
   }
-  async function gunzip(bytes) {
-    if (!(bytes[0] === 0x1f && bytes[1] === 0x8b)) return bytes;   // sunucu zaten açtıysa
-    var s = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
-    return new Uint8Array(await new Response(s).arrayBuffer());
+  try {
+    if (typeof SharedWorker === "undefined") throw new Error("SharedWorker yok");
+    var sw = new SharedWorker(CORE, { name: "damla", type: "module" });
+    port = sw.port;
+    port.onmessage = function (e) {
+      var m = e.data;
+      if (m.type === "progress") step(m.p, m.text);
+      else if (m.type === "ready") readyResolve();
+      else if (m.type === "error") readyReject(new Error(m.error));
+      else if (m.type === "res") {
+        var p = pending[m.id]; delete pending[m.id];
+        if (p) { if (m.error) p.no(new Error(m.error)); else p.ok(m.res); }
+      }
+    };
+    sw.onerror = function () { if (!inPage) { port = null; startInPage(); } };
+    port.start();
+    window.addEventListener("pagehide", function () { try { port.postMessage({ type: "close" }); } catch (e) {} });
+  } catch (e) { port = null; startInPage(); }
+  function send(q) {
+    if (!port) return inPage.handle(q);
+    return new Promise(function (ok, no) {
+      var id = ++seq; pending[id] = { ok: ok, no: no };
+      port.postMessage({ type: "req", id: id, q: q }, q.body ? [q.body.buffer] : []);
+    });
   }
 
-  // ---------------------------------------------------------------- motoru başlat
-  var handler = null;
-  var ready = (async function () {
-    step(6, "Python çalışma ortamı yükleniyor…");
-    var dbP = fetchBytes(ROOT + "motor/veri/damla.db.gz", 40, 80, "Veri seti indiriliyor");
-    var mod = await import(PY + "pyodide.mjs");
-    var py = await mod.loadPyodide({ indexURL: PY });
-    step(25, "Kütüphaneler yükleniyor…");
-    await py.loadPackage(["fastapi", "sqlalchemy", "bcrypt", "pydantic",
-      PY + "pyjwt-2.15.1-py3-none-any.whl", PY + "python_multipart-0.0.34-py3-none-any.whl"], { messageCallback: function () {} });
-    step(38, "Uygulama yükleniyor…");
-    var app = await fetchBytes(ROOT + "motor/damla_app.zip", 38, 40, "Uygulama yükleniyor");
-    py.FS.mkdirTree("/damla"); py.FS.mkdirTree("/data"); py.FS.mkdirTree("/tmp/storage");
-    py.unpackArchive(app, "zip", { extractDir: "/damla" });
-    var db = await gunzip(await dbP);
-    step(84, "Veritabanı açılıyor…");
-    py.FS.writeFile("/data/damla.db", db); db = null;
-    step(88, "Sunucu başlatılıyor…");
-    await py.runPythonAsync("import sys, warnings\nwarnings.filterwarnings('ignore')\nsys.path.insert(0, '/damla')\nimport damla_tarayici");
-    handler = py.pyimport("damla_tarayici").istek;
-    done();
-  })();
-  ready.catch(fail);
+  // ---------------------------------------------------------------- fiş/fatura okuma (Tesseract, tarayıcıda)
+  var OCR = ROOT + "motor/ocr/";
+  var ocrWorker = null;
+  function loadScript(src) {
+    return new Promise(function (ok, no) { var s = document.createElement("script"); s.src = src; s.onload = ok; s.onerror = function () { no(new Error(src)); }; document.head.appendChild(s); });
+  }
+  async function ocrImage(blob) {
+    if (!ocrWorker) {
+      ocrWorker = (async function () {
+        if (!window.Tesseract) await loadScript(OCR + "tesseract.min.js");
+        return window.Tesseract.createWorker("tur", 1, { workerPath: OCR + "worker.min.js", corePath: OCR, langPath: OCR, gzip: true });
+      })();
+    }
+    var w = await ocrWorker;
+    var r = await w.recognize(blob);
+    return { text: (r.data.text || "").trim(), confidence: (r.data.confidence || 0) / 100 };
+  }
+  async function ocrHeader(req) {
+    try {
+      var fd = await req.clone().formData();
+      var file = fd.get("file"), typed = (fd.get("ocr_text") || "").trim();
+      if (!file || typeof file === "string" || typed) return null;
+      var res = await ocrImage(file);
+      return encodeURIComponent(JSON.stringify(res.text ? res : { error: "empty" }));
+    } catch (e) {
+      console.warn(e);
+      return encodeURIComponent(JSON.stringify({ error: "unavailable" }));
+    }
+  }
 
   // ---------------------------------------------------------------- fetch yönlendirme
   function apiPath(u) {
@@ -92,28 +117,27 @@
     var i = u.pathname.indexOf("/api/");
     return i >= 0 ? u.pathname.slice(i) : null;
   }
-  var queue = Promise.resolve();   // istekler sırayla işlenir (tek SQLite bağlantısı)
   window.fetch = function (input, init) {
     var url;
     try { url = new URL(typeof input === "string" ? input : (input && input.url) || String(input), location.href); }
     catch (e) { return realFetch(input, init); }
     var path = apiPath(url);
     if (!path) return realFetch(input, init);
-    var job = queue.then(async function () {
+    return (async function () {
       await ready;
       var req = new Request(url.href, init && init.signal ? Object.assign({}, init, { signal: undefined }) : init);
       if (input instanceof Request && !init) req = input;
       var method = req.method || "GET";
+      var ocrH = (method === "POST" && path.indexOf("/api/me/actions/document") === 0) ? await ocrHeader(req) : null;
       var body = (method === "GET" || method === "HEAD") ? null : new Uint8Array(await req.arrayBuffer());
       var hs = []; req.headers.forEach(function (v, k) { hs.push([k, v]); });
-      var res = await handler(method, path, url.search.replace(/^\?/, ""), JSON.stringify(hs), body);
-      var arr = res.toJs(); res.destroy();
-      var status = arr[0], headers = JSON.parse(arr[1]), bytes = arr[2];
-      var h = new Headers(); headers.forEach(function (kv) { try { h.append(kv[0], kv[1]); } catch (e) {} });
-      var nobody = status === 204 || status === 304 || method === "HEAD";
-      return new Response(nobody ? null : bytes, { status: status, headers: h });
-    });
-    queue = job.catch(function () {});
-    return job;
+      if (ocrH) hs.push(["x-damla-ocr", ocrH]);
+      var key = ""; try { key = localStorage.getItem("damla_gemini_key") || ""; } catch (e) {}
+      if (key) hs.push(["x-damla-gemini", encodeURIComponent(key)]);
+      var r = await send({ method: method, path: path, query: url.search.replace(/^\?/, ""), headers: hs, body: body });
+      var h = new Headers(); r.headers.forEach(function (kv) { try { h.append(kv[0], kv[1]); } catch (e) {} });
+      var nobody = r.status === 204 || r.status === 304 || method === "HEAD";
+      return new Response(nobody ? null : r.body, { status: r.status, headers: h });
+    })();
   };
 })();
