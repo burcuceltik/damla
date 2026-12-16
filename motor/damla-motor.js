@@ -6,6 +6,7 @@
   var ROOT = new URL("../", self.src).href;            // sitenin kökü
   var PY = ROOT + "motor/py/";
   var realFetch = window.fetch.bind(window);
+  window.__damlaTarayici = true;
 
   // ---------------------------------------------------------------- yükleniyor ekranı
   var css = "#damla-yukleme{position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;" +
